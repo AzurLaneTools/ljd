@@ -423,6 +423,10 @@ def _extract_if_body(start_index, blocks, topmost_end):
     return body, end, end_index
 
 
+class _ExternalExpressionBranch(Exception):
+    pass
+
+
 def _unwarp_expressions_pack(blocks, pack):
     replacements = {}
 
@@ -484,10 +488,16 @@ def _unwarp_expressions_pack(blocks, pack):
         if skip_expression:
             continue
 
+        contents = [b.contents[:] for b in [start] + body]
         try:
             # Find the subexpression, and place it into the first block. After this
             #  point, the body of the subexpression is no longer needed.
             _unwarp_logical_expression(start, end, body)
+        except _ExternalExpressionBranch:
+            # Leave the branch structure intact for the statement pass.
+            for b, saved in zip([start] + body, contents):
+                b.contents[:] = saved
+            continue
         except (AssertionError, IndexError):
             if catch_asserts:
                 setattr(start, "_decompilation_error_here", True)
@@ -1201,11 +1211,26 @@ def _unwarp_expression(body, end, true, false):
 
             last_block_target = _get_target(last_block.warp)
 
-            if last_block_target.index < terminator_index:
-                i += 1
-                continue
-
-            assert last_block_target in terminators, '%s not in terminators' % last_block_target
+            if last_block_target not in terminators:
+                # A short-circuit branch can jump to a shared continuation
+                # after both alternatives, e.g. (a and b or c and d) and e.
+                if last_block_target not in body[target_index + 1:]:
+                    if last_block_target.index >= terminator_index:
+                        raise _ExternalExpressionBranch()
+                    i += 1
+                    continue
+                join_index = body.index(last_block_target)
+                join_warp = body[join_index - 1].warp
+                if (
+                    not isinstance(join_warp, nodes.ConditionalWarp)
+                    or join_warp.true_target != last_block_target
+                    or join_warp.false_target not in terminators
+                ):
+                    if last_block_target.index >= terminator_index:
+                        raise _ExternalExpressionBranch()
+                    i += 1
+                    continue
+                target_index = join_index
 
             subexpression = body[i:target_index]
         else:
